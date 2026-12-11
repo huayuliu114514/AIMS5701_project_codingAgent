@@ -1,6 +1,5 @@
 """Run an agent in prepared checkouts, or grade saved patches with SWE-bench."""
 from __future__ import annotations
-
 import argparse
 import importlib
 import json

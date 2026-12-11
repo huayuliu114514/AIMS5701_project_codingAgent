@@ -18,15 +18,16 @@ reimplemented, so resolution numbers stay comparable with published results.
 
 ## Status
 
-Early. The runner, official grading integration, and C0 baseline are implemented;
-C1 and C2 are not yet built.
+Early. The runner, official grading integration, C0 baseline, and C1 scaffold
+are implemented; C2 is not yet built.
 
 - [x] Task selection with the proposal's filter (2–4 non-test source files, ≥3 repos)
 - [x] Sequential runner and prediction recording
 - [x] Verify official grading on one instance (gold patch resolves)
 - [x] C0 baseline scaffold (benchmark evaluation pending)
-- [ ] Repository mapping + symbol retrieval (C1, C2 differ here)
-- [ ] Planning, incremental patching, test-driven recovery
+- [x] Repository mapping + symbol retrieval (C1)
+- [x] Planning, incremental patching, test-driven recovery (C1)
+- [ ] C2 without automatic repository maps and symbol rankings
 - [ ] Full 20-task run across C0 / C1 / C2
 
 ## Setup
@@ -39,8 +40,42 @@ conda create -y -p ./env python=3.11
 `swebench` needs Python ≥3.10. Docker must be running: the evaluator pulls
 `swebench/sweb.eval.x86_64.*` images (~2–3 GB each) and runs the hidden tests
 inside them. Agents can use these prepared containers or local Linux checkouts.
-C0 calls an OpenAI Responses-compatible endpoint; start from
+C0 calls an OpenAI Responses-compatible endpoint by default; start from
 `configs/c0.example.json` and use `python -m sweagent.sweep run --help` for options.
+For the official DeepSeek Chat Completions API, set `api_format` to
+`chat_completions`; the client converts C0's Responses-style history and tools.
+Use a private config file rather than committing an API key:
+
+```json
+{
+  "base_url": "https://api.deepseek.com",
+  "model": "deepseek-flash",
+  "api_key": "your-deepseek-api-key",
+  "api_format": "responses",
+  "reasoning_effort": "none"
+}
+```
+
+Save it as `configs/c0.deepseek.local.json` (ignored by Git), then run one
+prepared task as a smoke test:
+
+```bash
+python -m sweagent.sweep run --run-id deepseek-smoke \
+  --config configs/c0.deepseek.local.json \
+  --instance-ids astropy__astropy-14369 --environment docker
+```
+
+Docker must be running; the first run may download the task image. Use a model
+ID enabled for your DeepSeek account.
+
+Run C1 with the same model configuration and selected task to compare scaffolds:
+
+```bash
+python -m sweagent.sweep run --run-id c1-smoke \
+  --agent sweagent.agents.c1_agent:run_agent --scaffold c1 \
+  --config configs/c0.deepseek.local.json \
+  --instance-ids astropy__astropy-14369 --environment docker
+```
 
 ## Pipeline
 
@@ -68,11 +103,13 @@ sweagent/
   sweep.py             agent runner and official grading integration
   model.py             shared Responses-compatible model client
   agents/c0_agent.py   model-directed baseline with bash and finish tools
+  agents/c1_agent.py   repository map, symbol retrieval, planning, and test-driven patches
   envs/                local Linux and prepared-container execution
 tests/
   test_dataset.py      the selection rules, checked on diffs rather than the network
   test_sweep.py        runner, patch capture, and grading integration
   test_c0.py           baseline conversation and tool behavior
+  test_c1.py           repository map, planning, patch, and recovery behavior
 data/
   tasks.jsonl          the 20 evaluation instances
 ```

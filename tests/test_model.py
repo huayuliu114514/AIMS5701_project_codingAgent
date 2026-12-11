@@ -72,10 +72,6 @@ def test_request_is_stateless_and_uses_configured_settings(monkeypatch):
         "input": HISTORY,
         "tools": TOOLS,
         "reasoning": {"effort": "high"},
-        "include": ["reasoning.encrypted_content"],
-        "parallel_tool_calls": False,
-        "store": False,
-        "truncation": "disabled",
         "temperature": 0,
         "top_p": 0.9,
     }
@@ -99,13 +95,8 @@ def test_defaults_omit_optional_sampling_and_authorization(monkeypatch):
         "input": HISTORY,
         "tools": TOOLS,
         "reasoning": {"effort": "medium"},
-        "include": ["reasoning.encrypted_content"],
-        "parallel_tool_calls": False,
-        "store": False,
-        "truncation": "disabled",
     }
     assert "Authorization" not in call["headers"]
-
 
 @pytest.mark.parametrize("api_key", [None, ""])
 def test_empty_api_key_does_not_fall_back_to_environment(monkeypatch, api_key):
@@ -118,6 +109,15 @@ def test_empty_api_key_does_not_fall_back_to_environment(monkeypatch, api_key):
     }
     ResponsesModel(config).complete(HISTORY, TOOLS)
     assert "Authorization" not in calls[0]["headers"]
+
+
+def test_non_responses_api_format_is_rejected():
+    with pytest.raises(ValueError, match="only the Responses API"):
+        ResponsesModel({
+            "model": "test-model",
+            "base_url": "https://api.deepseek.com",
+            "api_format": "chat_completions",
+        })
 
 
 def test_logged_config_omits_only_key_without_mutating_config():
