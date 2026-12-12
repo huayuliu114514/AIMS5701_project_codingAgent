@@ -18,22 +18,21 @@ class ContextLimitError(RuntimeError):
 
 
 class ResponsesModel:
-    """POST one request to config['base_url'] + '/responses' and return raw JSON."""
+    """POST one request to a stateless Responses API endpoint."""
 
     def __init__(self, config: dict):
         self.config = config
+        if config.get("api_format", "responses") != "responses":
+            raise ValueError("only the Responses API is supported")
         self.url = config["base_url"].rstrip("/") + "/responses"
 
     def complete(self, history: list[dict], tools: list[dict]) -> dict:
+        # --- Responses API request ---
         payload = {
             "model": self.config["model"],
             "input": history,
             "tools": tools,
             "reasoning": {"effort": self.config.get("reasoning_effort", "medium")},
-            "include": ["reasoning.encrypted_content"],
-            "parallel_tool_calls": False,
-            "store": False,
-            "truncation": "disabled",
         }
         if "temperature" in self.config:
             payload["temperature"] = self.config["temperature"]
@@ -45,6 +44,7 @@ class ResponsesModel:
         if key:
             headers["Authorization"] = f"Bearer {key}"
 
+        # --- HTTP request and Responses API error handling ---
         response = requests.post(
             self.url, json=payload, headers=headers, timeout=None, stream=False
         )
@@ -53,10 +53,18 @@ class ResponsesModel:
         except requests.exceptions.JSONDecodeError:
             response.raise_for_status()
             raise
+
+        if not isinstance(body, dict):
+            response.raise_for_status()
+            raise RuntimeError("Responses API returned a non-object JSON response")
         error = body.get("error")
-        if error and error.get("code") == "context_length_exceeded":
-            raise ContextLimitError(error["message"], body)
+        if isinstance(error, dict) and error.get("code") == "context_length_exceeded":
+            raise ContextLimitError(
+                error.get("message", "context length exceeded"), body
+            )
         response.raise_for_status()
+        if error:
+            raise RuntimeError(error)
         if body.get("status") == "failed":
             raise RuntimeError(error)
         return body
