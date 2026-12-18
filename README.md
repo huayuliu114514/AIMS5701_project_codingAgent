@@ -131,6 +131,12 @@ returns almost exclusively two-file tasks, which clusters everything at the easy
 end and compresses the differences between scaffolds — the exact quantity the
 study exists to measure.
 
+**The symbol-search gate is structural, not advisory.** Small models default
+to grep through bash even when a repository-wide symbol index is offered, so C1
+refuses the first apply_patch until a search_symbols call has succeeded — the
+same mechanism that makes plan mandatory. A scaffold's added tools only shape
+the trajectory if their use is enforced; otherwise C1 collapses toward C2.
+
 **`Task` deliberately omits the gold patch and the FAIL_TO_PASS / PASS_TO_PASS
 lists.** They are the answer. The official harness loads them itself at grading
 time, keyed by `instance_id`.

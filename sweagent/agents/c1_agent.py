@@ -8,7 +8,10 @@ from pathlib import Path
 
 from sweagent.model import ContextLimitError, ResponsesModel, logged_config
 
-CONTINUE = "Continue the investigation, or call finish when the change is verified."
+CONTINUE = (
+    "Prefer search_symbols over grep to locate definitions. "
+    "Continue the investigation, or call finish when the change is verified."
+)
 DEFAULT_MAX_OBSERVATION_CHARS = 20000
 DEFAULT_MAX_REPO_MAP_CHARS = 12000
 
@@ -77,7 +80,12 @@ TOOLS = [
     {
         "type": "function",
         "name": "search_symbols",
-        "description": "Find Python class and function definitions relevant to a query.",
+        "description": (
+            "One-step repository symbol index: returns matching Python class and "
+            "function definitions with file:line across all tracked files. Faster "
+            "and more precise than grep. Use this first to locate where a symbol "
+            "or concept is defined, before reading or editing files."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -91,7 +99,11 @@ TOOLS = [
     {
         "type": "function",
         "name": "bash",
-        "description": "Run a Bash command in the repository, for exploration or checks.",
+        "description": (
+            "Run a Bash command in the repository for quick checks: reading files, "
+            "git status, running scripts. To locate class or function definitions, "
+            "use search_symbols instead of grep."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -179,9 +191,11 @@ def _repository_map(environment, limit: int) -> str:
 def _initial_prompt(problem_statement: str, environment, limit: int, repo_map: str) -> str:
     return f"""You are fixing a software issue in the repository at {environment.workdir}.
 
-Use the repository map and search_symbols to find relevant code before editing.
-Start by recording a concise plan with the plan tool. Prefer apply_patch for
-small, incremental unified diffs instead of editing files through shell commands.
+1. Locate relevant definitions: call search_symbols before reading or editing
+files; do not grep for definitions yourself.
+2. Record a concise plan with the plan tool.
+3. Apply small, incremental patches with apply_patch instead of editing files
+through shell commands.
 After each applied patch, run focused regression tests and the relevant existing
 test module, including negative/invalid-input cases. Do not remove, weaken, or
 rewrite existing tests just to make them pass. If a test fails, inspect the
@@ -198,8 +212,8 @@ Make exactly one tool invocation per turn.
 
 Tools:
 - plan(steps): record the investigation, implementation, and verification plan.
-- search_symbols(query): retrieve relevant Python definitions from the repository.
-- bash(command): explore the repository or run non-test commands.
+- search_symbols(query): one-step repository symbol index; use it first to locate definitions instead of grep.
+- bash(command): run quick shell checks or read files; for locating definitions use search_symbols.
 - apply_patch(patch): apply one incremental Git diff.
 - test(command): run a focused test; use this after each patch.
 - finish(): submit the current working tree after testing the latest patch.
@@ -311,6 +325,7 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
     }
     history = []
     plan: list[str] = []
+    symbols_searched = False
     patch_needs_test = False
     verification_failed = False
 
@@ -423,6 +438,14 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
                             executed=False,
                         )
                         continue
+                    if not symbols_searched:
+                        record_result(
+                            turn, call,
+                            "error: run search_symbols to locate the relevant code "
+                            "before applying patches",
+                            executed=False,
+                        )
+                        continue
                     usage["patch_attempts"] += 1
                     command = _patch_command(argument)
                     phase = "apply_patch"
@@ -467,6 +490,9 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
                         patch_needs_test = True
                         verification_failed = True
                         usage["test_failures"] += 1
+                elif kind == "search_symbols" and result.returncode == 0:
+                    symbols_searched = True
+                    observation = f"Symbol search complete.\n{observation}"
                 elif kind == "bash":
                     usage["bash_calls"] += 1
                 fields = {
