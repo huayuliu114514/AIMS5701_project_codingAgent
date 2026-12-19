@@ -131,39 +131,20 @@ returns almost exclusively two-file tasks, which clusters everything at the easy
 end and compresses the differences between scaffolds — the exact quantity the
 study exists to measure.
 
-**C1 maps directories before searching symbols.** Its overview counts tracked
-Python, C (`.c`, `.h`), C++, Java, Shell (`.sh`), Batch (`.bat`), PowerShell
-(`.ps1`) and CMD (`.cmd`) files, omitting absent types. It groups paths up to
-two levels deep and marks files in test directories. Symbol lookup remains
-Python-specific. A plan and a completed search are required before patching.
+**The symbol-search gate is structural, not advisory.** Small models default
+to grep through bash even when a repository-wide symbol index is offered, so C1
+refuses the first apply_patch until a search_symbols call has succeeded — the
+same mechanism that makes plan mandatory. A scaffold's added tools only shape
+the trajectory if their use is enforced; otherwise C1 collapses toward C2.
 
-**C1 accepts ordinary Git diffs or a single-file shorthand.** In the latter,
-write `@@` instead of a numbered hunk header. The old lines (context and
-removals) must match exactly once. Include more context if ambiguous. Git
-recounts hunk lengths and validates the patch in both formats.
-
-```diff
-diff --git a/example.py b/example.py
---- a/example.py
-+++ b/example.py
-@@
- def increment(n):
--    return n
-+    return n + 1
-```
-
-**Use clean, disposable workspaces.** C1 refuses a dirty starting tree and
-commits each accepted patch as a checkpoint. After `bash` or `test`, it checks
-HEAD and Git status and rolls back unexpected changes with `git reset --hard`
-and `git clean -fd`. This is workflow enforcement, not a sandbox. Review all
-changes with `git diff <starting-commit>`. C0 remains Bash-only.
-
-**Measure resource use without an overall budget.** Both agents log requests,
-token usage, command results and elapsed time without a task-level token, turn
-or time limit. C1 also records applied patches and peak reported tokens in a
-single response (input plus output). `test` uses Bash `pipefail` to propagate
-pipeline failures. Exit status alone cannot detect a test runner that reports
-errors but exits successfully. Only the official grader determines resolution.
+**Repository writes are confined to apply_patch.** bash and test may only
+inspect the tree: after each call, the runner checks `git status --porcelain`,
+reverts any modification, and reports the discard back to the model, while
+each successful apply_patch is committed as the new authorized state. Without
+this, a model can reach the grading harness through bash alone and the gates
+above never fire. Workspaces whose initial tree is not clean degrade to
+recording violations without reverting, and C0 deliberately has no such guard:
+bash is its only write channel.
 
 **`Task` deliberately omits the gold patch and the FAIL_TO_PASS / PASS_TO_PASS
 lists.** They are the answer. The official harness loads them itself at grading

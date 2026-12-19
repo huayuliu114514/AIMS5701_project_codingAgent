@@ -3,25 +3,17 @@ from __future__ import annotations
 
 import base64
 import json
-import subprocess
 import time
-from collections import Counter, defaultdict
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from sweagent.model import ContextLimitError, ResponsesModel, logged_config
 
-CONTINUE = "Continue working on the issue, or call finish when verified."
+CONTINUE = (
+    "Prefer search_symbols over grep to locate definitions. "
+    "Continue the investigation, or call finish when the change is verified."
+)
 DEFAULT_MAX_OBSERVATION_CHARS = 20000
-DEFAULT_MAX_REPO_MAP_CHARS = 5000
-
-FILE_TYPES = {
-    suffix: name
-    for name, extensions in {
-        "Python": "py pyx pyi", "C": "c h", "C++": "cc cpp cxx hpp hh hxx C H",
-        "Java": "java", "Shell": "sh", "Batch": "bat", "PowerShell": "ps1", "CMD": "cmd",
-    }.items()
-    for suffix in extensions.split()
-}
+DEFAULT_MAX_REPO_MAP_CHARS = 12000
 
 SYMBOL_SEARCH_SCRIPT = r"""
 import ast
@@ -88,7 +80,12 @@ TOOLS = [
     {
         "type": "function",
         "name": "search_symbols",
-        "description": "Rank Python definitions by symbol or concept and return file:line locations.",
+        "description": (
+            "One-step repository symbol index: returns matching Python class and "
+            "function definitions with file:line across all tracked files. Faster "
+            "and more precise than grep. Use this first to locate where a symbol "
+            "or concept is defined, before reading or editing files."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -102,7 +99,12 @@ TOOLS = [
     {
         "type": "function",
         "name": "bash",
-        "description": "Inspect files, repository state or runtime behavior without editing files.",
+        "description": (
+            "Run a read-only Bash command in the repository for quick checks: "
+            "reading files, git status, running scripts. Edits made through bash "
+            "are discarded; change files with apply_patch. To locate class or "
+            "function definitions, use search_symbols instead of grep."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -116,17 +118,11 @@ TOOLS = [
     {
         "type": "function",
         "name": "apply_patch",
-        "description": (
-            "Apply a Git diff. Use @@ alone instead of line numbers for one file with "
-            "unique exact context. Standard numbered hunks also work; counts are recalculated."
-        ),
+        "description": "Apply one incremental unified Git diff to the working tree.",
         "parameters": {
             "type": "object",
             "properties": {
-                "patch": {
-                    "type": "string",
-                    "description": "Example: diff --git a/x b/x\n--- a/x\n+++ b/x\n@@\n context\n-old\n+new\n more context",
-                }
+                "patch": {"type": "string", "description": "A unified diff beginning with a diff --git header."}
             },
             "required": ["patch"],
             "additionalProperties": False,
@@ -137,8 +133,9 @@ TOOLS = [
         "type": "function",
         "name": "test",
         "description": (
-            "Run regression checks. Use commands that exit nonzero on failure. "
-            "Inspect output for exceptions even on exit 0. Bash pipefail is enabled."
+            "Run a focused test or verification command after the latest patch. "
+            "The working tree is reset after the command, so tests must not rely "
+            "on files they create."
         ),
         "parameters": {
             "type": "object",
@@ -166,84 +163,84 @@ TOOLS = [
 
 
 def _repository_map(environment, limit: int) -> str:
-    result = environment.execute("git ls-files -z")
+    result = environment.execute("git ls-files")
     if result.returncode != 0:
         raise RuntimeError(
             f"could not build repository map (exit {result.returncode}):\n{result.output}"
         )
 
-    paths = [PurePosixPath(p) for p in result.output.split("\0") if p]
-    totals = Counter()
-    groups = defaultdict(Counter)
-    metadata = []
+    paths = sorted(path for path in result.output.splitlines() if path)
+    directories: dict[str, int] = {}
     for path in paths:
-        if len(path.parts) == 1 and path.name.lower().startswith((
-            "readme", "pyproject.", "setup.", "tox.", "pytest.", "requirements",
-            "conftest.", "makefile", "cmakelists.", "pom.xml", "build.gradle",
-        )):
-            metadata.append(path.name)
-        suffix = path.suffix[1:]
-        kind = FILE_TYPES.get(suffix) or FILE_TYPES.get(suffix.lower())
-        if not kind:
-            continue
-        folders = path.parts[:-1]
-        group = "/".join(folders[:2]) or "."
-        totals[kind] += 1
-        groups[group][kind] += 1
-        if any(part.lower() in {"test", "tests"} for part in folders):
-            groups[group]["in test directories"] += 1
-
-    def describe(counts):
-        return ", ".join(f"{name}: {counts[name]}" for name in sorted(counts))
-
-    header = f"Tracked files: {len(paths)}"
-    if totals:
-        header += "\nCode: " + describe(totals)
-    if metadata:
-        header += "\nRoot metadata: " + ", ".join(sorted(metadata))[:300]
-    if not groups:
-        return header[:max(limit, 0)]
-    header += "\nCode grouped by directory (up to two levels):"
-    def render(rows):
-        return "\n".join([header] + [f"{name}/  {describe(rows[name])}" for name in sorted(rows)])
-
-    text = render(groups)
-    if len(text) > limit:
-        parents = defaultdict(Counter)
-        for name, counts in groups.items():
-            parents[name.split("/")[0]].update(counts)
-        text = render(parents)
-    if len(text) > limit:
-        marker = "\n... directory detail omitted"
-        text = text[:max(0, limit - len(marker))].rsplit("\n", 1)[0] + marker
-    return text[:max(0, limit)]
+        top_level = path.split("/", 1)[0] if "/" in path else "<root>"
+        directories[top_level] = directories.get(top_level, 0) + 1
+    summary = [
+        f"Tracked files: {len(paths)}",
+        "Top-level entries: "
+        + ", ".join(f"{name} ({count})" for name, count in sorted(directories.items())[:30]),
+        "Tracked paths:",
+    ]
+    output = "\n".join(summary)
+    included = 0
+    for path in paths:
+        line = f"\n{path}"
+        if len(output) + len(line) > limit:
+            break
+        output += line
+        included += 1
+    if included < len(paths):
+        output += f"\n... {len(paths) - included} paths omitted (map limit: {limit} characters)"
+    return output
 
 
 def _initial_prompt(
-    problem_statement: str, environment, limit: int, repo_map: str, start_commit: str
+    problem_statement: str, environment, limit: int, repo_map: str, write_guard: bool
 ) -> str:
-    return f"""Fix the issue in {environment.workdir} with a small, maintainable change.
+    guard_note = (
+        ""
+        if write_guard
+        else (
+            "\nNote: write-protection is disabled in this workspace; bash edits are "
+            "recorded but not reverted."
+        )
+    )
+    return f"""You are fixing a software issue in the repository at {environment.workdir}.
+
+1. Locate relevant definitions: call search_symbols before reading or editing
+files; do not grep for definitions yourself.
+2. Record a concise plan with the plan tool.
+3. Apply small, incremental patches with apply_patch instead of editing files
+through shell commands.
+After each applied patch, run focused regression tests and the relevant existing
+test module, including negative/invalid-input cases. Do not remove, weaken, or
+rewrite existing tests just to make them pass. If a test fails, inspect the
+failure, fix the cause, and rerun the failing test as well as the relevant
+regression suite. A failing test remains unresolved until a subsequent test
+command exits with code 0. Never finish while a test failure is unresolved or
+the latest applied patch has not passed a test.
+
+Each command starts a fresh Bash shell in the repository; no shell state persists
+between calls. bash and test must not modify repository files: any modification
+they make is discarded, so edit files only through apply_patch. Commands time out
+after {environment.command_timeout:g} seconds.
+Command output longer than {limit} characters is truncated in the middle; the full
+output stays in the runner log. The exit code and timeout status are always reported.
 Make exactly one tool invocation per turn.
 
-Use the map, search_symbols and bash to inspect relevant code and tests.
-Record a brief plan and run search_symbols before your first patch.
-Edit only with apply_patch. If a patch fails, re-read the source and adjust
-the diff rather than repeating it. Never weaken tests to make them pass.
-After a coherent change, use test to run focused checks and relevant existing
-tests. Inspect failures and exceptions, fix the cause and rerun failing checks.
-Review the cumulative diff with git diff {start_commit} before finish.
-
-Patches are committed automatically. Repository edits by bash or test are
-rolled back. Each command has a fresh shell and a {environment.command_timeout:g}s
-timeout. Output is truncated automatically at {limit} characters; avoid piping
-tests through tail. Verify the latest changes before submitting.
+Tools:
+- plan(steps): record the investigation, implementation, and verification plan.
+- search_symbols(query): one-step repository symbol index; use it first to locate definitions instead of grep.
+- bash(command): run READ-ONLY shell checks or read files; edits through bash are discarded. For locating definitions use search_symbols.
+- apply_patch(patch): apply one incremental Git diff.
+- test(command): run a focused test; use this after each patch. Files the test creates are removed afterwards.
+- finish(): submit the current working tree after testing the latest patch.
 
 Repository map:
 {repo_map}
 
 Issue:
 {problem_statement}
-"""
+{guard_note}"""
 
 
 def _observation(result, limit: int) -> str:
@@ -313,71 +310,14 @@ def _search_command(query: str) -> str:
     )
 
 
-def _locate_hunks(patch: str, environment) -> str:
-    """Expand bare @@ markers in a single-file diff using unique, exact old lines."""
-    header, *hunks = patch.split("\n@@\n")
-    if not hunks:
-        return patch
-    if "\ndiff --git " in patch or "\n@@ " in patch:
-        raise ValueError("use bare @@ for all hunks of one file, or use numbered diffs")
-    old_path = next((line[4:] for line in header.splitlines() if line.startswith("--- ")), "")
-    if old_path == "/dev/null":
-        if len(hunks) != 1 or not all(line.startswith("+") for line in hunks[0].splitlines()):
-            raise ValueError("use a single additions-only hunk for a new file")
-        return patch.replace("\n@@\n", "\n@@ -0,0 +1 @@\n", 1)
-    if not old_path.startswith("a/"):
-        raise ValueError("include --- a/path and +++ b/path before @@")
-    try:
-        source = environment.git("show", ":" + old_path[2:]).splitlines()
-    except (subprocess.CalledProcessError, UnicodeError) as exc:
-        raise ValueError("cannot read the tracked file; check its path") from exc
-
-    parts = [header]
-    delta = 0
-    for hunk in hunks:
-        lines = hunk.splitlines()
-        old = [line[1:] for line in lines if line.startswith((" ", "-"))]
-        if not old:
-            raise ValueError("include unchanged context around the insertion")
-        hits = [i for i, line in enumerate(source)
-                if line == old[0] and source[i:i + len(old)] == old]
-        if len(hits) != 1:
-            raise ValueError(f"old lines match {len(hits)} locations; re-read and add unique context")
-        start = hits[0] + 1
-        new_count = sum(line.startswith((" ", "+")) for line in lines)
-        parts.extend([f"@@ -{start},{len(old)} +{start + delta},{new_count} @@", hunk])
-        delta += new_count - len(old)
-    return "\n".join(parts)
-
-
-def _patch_command(patch: str, *, located: bool = False) -> str:
-    if not patch.endswith("\n"):
-        patch += "\n"
+def _patch_command(patch: str) -> str:
     encoded = base64.b64encode(patch.encode("utf-8")).decode("ascii")
-    # Git validates the entire patch before writing. Context-free replacements
-    # are only allowed after the old text has been located unambiguously.
-    flags = "--unidiff-zero " if located else ""
-    return f"printf %s {encoded} | base64 -d | git apply --recount {flags}-"
-
-
-def _commit_id(value: str) -> str:
-    if len(value) not in (40, 64) or any(c not in "0123456789abcdef" for c in value):
-        raise RuntimeError("cannot identify C1 checkpoint")
-    return value
-
-
-def _workspace_state(run_command):
-    result = run_command("git rev-parse HEAD && git status --porcelain")
-    if result.returncode != 0 or not result.output.strip():
-        raise RuntimeError(f"cannot inspect C1 workspace: {result.output}")
-    head, _, status = result.output.partition("\n")
-    return _commit_id(head), status
-
-
-def _restore(run_command, checkpoint):
-    result = run_command(f"git reset --hard {checkpoint} && git clean -fd")
-    if result.returncode != 0:
-        raise RuntimeError(f"cannot restore C1 checkpoint: {result.output}")
+    path = "/tmp/c1-agent.patch"
+    return (
+        "python -c \"import base64,pathlib; "
+        f"pathlib.Path('{path}').write_bytes(base64.b64decode('{encoded}'))\" "
+        f"&& git apply --check {path} && git apply {path}"
+    )
 
 
 def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) -> dict:
@@ -391,13 +331,11 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
         "bash_calls": 0,
         "symbol_searches": 0,
         "patch_attempts": 0,
-        "patches_applied": 0,
         "test_runs": 0,
         "test_failures": 0,
         "write_violations": 0,
         "input_tokens": 0,
         "output_tokens": 0,
-        "peak_context_tokens": 0,
         "model_seconds": 0.0,
         "command_seconds": 0.0,
         "total_seconds": 0.0,
@@ -415,6 +353,7 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
     plan: list[str] = []
     symbols_searched = False
     patch_needs_test = False
+    verification_failed = False
 
     with (log_dir / "trajectory.jsonl").open("a", encoding="utf-8") as trajectory:
         def log(event: dict) -> None:
@@ -457,12 +396,19 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
             finally:
                 usage["command_seconds"] += time.monotonic() - map_started
             (log_dir / "repo_map.txt").write_text(repo_map + "\n", encoding="utf-8")
-            start_commit, status = _workspace_state(run_command)
-            if status:
-                raise RuntimeError("C1 requires a clean, disposable checkout; existing changes left intact")
-            checkpoint = start_commit
-            log({"type": "write_guard", "strict": True, "start_commit": start_commit})
-            prompt = _initial_prompt(problem_statement, environment, limit, repo_map, start_commit)
+            start_status = run_command("git status --porcelain")
+            write_guard = (
+                start_status.returncode == 0 and not start_status.output.strip()
+            )
+            log({
+                "type": "write_guard",
+                "strict": write_guard,
+                "status": start_status.output if start_status.returncode == 0 else None,
+                "exit_code": start_status.returncode,
+            })
+            prompt = _initial_prompt(
+                problem_statement, environment, limit, repo_map, write_guard
+            )
             history = [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}]
             log({"type": "repository_map", "map": repo_map})
             log({"type": "prompt", "prompt": prompt})
@@ -484,9 +430,6 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
                 reported = response["usage"]
                 usage["input_tokens"] += reported["input_tokens"]
                 usage["output_tokens"] += reported["output_tokens"]
-                usage["peak_context_tokens"] = max(
-                    usage["peak_context_tokens"], reported["input_tokens"] + reported["output_tokens"]
-                )
                 output = response["output"]
                 history.extend(output)
                 calls = [item for item in output if item["type"] == "function_call"]
@@ -542,16 +485,8 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
                         )
                         continue
                     usage["patch_attempts"] += 1
+                    command = _patch_command(argument)
                     phase = "apply_patch"
-                    locate_started = time.monotonic()
-                    try:
-                        patch = _locate_hunks(argument, environment)
-                    except ValueError as exc:
-                        record_result(turn, call, f"Patch not applied: {exc}", executed=False)
-                        continue
-                    finally:
-                        usage["command_seconds"] += time.monotonic() - locate_started
-                    command = _patch_command(patch, located=patch != argument)
                 elif kind == "finish":
                     if not plan:
                         record_result(
@@ -560,7 +495,7 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
                             executed=False,
                         )
                         continue
-                    if patch_needs_test:
+                    if patch_needs_test or verification_failed:
                         record_result(
                             turn, call,
                             "error: tests are still required or failing; fix any failure, "
@@ -572,69 +507,78 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
                     usage["stop_reason"] = "finish"
                     break
                 else:
-                    command = "set -o pipefail\n" + argument if kind == "test" else argument
+                    command = argument
                     phase = kind
 
                 result = run_command(command)
                 observation = _observation(result, limit)
-                if kind == "apply_patch":
-                    if result.returncode != 0:
-                        observation += "\nPatch not applied. Re-read the source and try a smaller diff."
-                    else:
+                if kind == "apply_patch" and result.returncode == 0:
+                    patch_needs_test = True
+                    observation = f"Patch applied.\n{observation}"
+                    if write_guard:
                         commit = run_command(
                             "git add -A && git -c user.name=c1-agent "
-                            "-c user.email=c1-agent@local commit --quiet -m c1-authorized "
-                            "&& git rev-parse HEAD"
+                            "-c user.email=c1-agent@local commit --allow-empty "
+                            "--quiet -m c1-authorized"
                         )
                         if commit.returncode != 0:
-                            _restore(run_command, checkpoint)
+                            run_command("git reset --hard HEAD && git clean -fd")
                             log({
                                 "type": "write_guard_error",
                                 "turn": turn,
                                 "error": "authorized commit failed; patch reverted",
                                 "output": commit.output,
                             })
-                            observation = "Patch reverted: could not checkpoint changes.\n" + commit.output[:500]
-                        else:
-                            checkpoint = _commit_id(commit.output.strip().split("\n")[-1])
-                            usage["patches_applied"] += 1
-                            patch_needs_test = True
-                            observation = f"Patch applied at {checkpoint[:12]}.\n{observation}"
+                            patch_needs_test = False
+                            observation = (
+                                "error: could not record the applied patch; it was "
+                                "reverted. Retry apply_patch.\n" + observation
+                            )
+                elif kind == "test":
+                    usage["test_runs"] += 1
+                    if result.returncode == 0:
+                        patch_needs_test = False
+                        verification_failed = False
+                    else:
+                        patch_needs_test = True
+                        verification_failed = True
+                        usage["test_failures"] += 1
                 elif kind == "search_symbols" and result.returncode == 0:
                     symbols_searched = True
                     observation = f"Symbol search complete.\n{observation}"
                 elif kind == "bash":
                     usage["bash_calls"] += 1
                 if kind in {"bash", "test"}:
-                    head, status = _workspace_state(run_command)
-                    tracked = head != checkpoint or any(
-                        not line.startswith("??") for line in status.splitlines()
-                    )
-                    if tracked or status:
-                        _restore(run_command, checkpoint)
+                    status = run_command("git status --porcelain")
+                    dirty = status.returncode == 0 and bool(status.output.strip())
+                    if dirty:
+                        tracked = any(
+                            line and not line.startswith("??")
+                            for line in status.output.splitlines()
+                        )
+                        reverted = write_guard
+                        rollback_exit = None
+                        if reverted:
+                            rollback = run_command(
+                                "git reset --hard HEAD && git clean -fd"
+                            )
+                            rollback_exit = rollback.returncode
                         usage["write_violations"] += 1
                         log({
                             "type": "bash_write_violation",
                             "turn": turn,
                             "kind": kind,
                             "call_id": call["call_id"],
-                            "discarded": status,
-                            "observed_head": head,
-                            "checkpoint": checkpoint,
-                            "reverted": True,
-                            "rollback_exit": 0,
+                            "discarded": status.output,
+                            "reverted": reverted,
+                            "rollback_exit": rollback_exit,
                         })
-                        if kind == "bash" or tracked:
+                        if reverted and (kind == "bash" or tracked):
                             observation += (
                                 "\nerror: this command must not modify repository "
                                 "files; the changes were discarded. Use apply_patch "
                                 "for edits."
                             )
-                    if kind == "test":
-                        usage["test_runs"] += 1
-                        patch_needs_test = result.returncode != 0 or result.timed_out or tracked
-                        if patch_needs_test:
-                            usage["test_failures"] += 1
                 fields = {
                     "executed": True,
                     "command": command,
