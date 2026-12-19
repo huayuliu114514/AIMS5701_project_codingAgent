@@ -137,6 +137,15 @@ refuses the first apply_patch until a search_symbols call has succeeded — the
 same mechanism that makes plan mandatory. A scaffold's added tools only shape
 the trajectory if their use is enforced; otherwise C1 collapses toward C2.
 
+**Repository writes are confined to apply_patch.** bash and test may only
+inspect the tree: after each call, the runner checks `git status --porcelain`,
+reverts any modification, and reports the discard back to the model, while
+each successful apply_patch is committed as the new authorized state. Without
+this, a model can reach the grading harness through bash alone and the gates
+above never fire. Workspaces whose initial tree is not clean degrade to
+recording violations without reverting, and C0 deliberately has no such guard:
+bash is its only write channel.
+
 **`Task` deliberately omits the gold patch and the FAIL_TO_PASS / PASS_TO_PASS
 lists.** They are the answer. The official harness loads them itself at grading
 time, keyed by `instance_id`.

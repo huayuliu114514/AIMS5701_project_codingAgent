@@ -100,9 +100,10 @@ TOOLS = [
         "type": "function",
         "name": "bash",
         "description": (
-            "Run a Bash command in the repository for quick checks: reading files, "
-            "git status, running scripts. To locate class or function definitions, "
-            "use search_symbols instead of grep."
+            "Run a read-only Bash command in the repository for quick checks: "
+            "reading files, git status, running scripts. Edits made through bash "
+            "are discarded; change files with apply_patch. To locate class or "
+            "function definitions, use search_symbols instead of grep."
         ),
         "parameters": {
             "type": "object",
@@ -131,7 +132,11 @@ TOOLS = [
     {
         "type": "function",
         "name": "test",
-        "description": "Run a focused test or verification command after the latest patch.",
+        "description": (
+            "Run a focused test or verification command after the latest patch. "
+            "The working tree is reset after the command, so tests must not rely "
+            "on files they create."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -188,7 +193,17 @@ def _repository_map(environment, limit: int) -> str:
     return output
 
 
-def _initial_prompt(problem_statement: str, environment, limit: int, repo_map: str) -> str:
+def _initial_prompt(
+    problem_statement: str, environment, limit: int, repo_map: str, write_guard: bool
+) -> str:
+    guard_note = (
+        ""
+        if write_guard
+        else (
+            "\nNote: write-protection is disabled in this workspace; bash edits are "
+            "recorded but not reverted."
+        )
+    )
     return f"""You are fixing a software issue in the repository at {environment.workdir}.
 
 1. Locate relevant definitions: call search_symbols before reading or editing
@@ -205,7 +220,9 @@ command exits with code 0. Never finish while a test failure is unresolved or
 the latest applied patch has not passed a test.
 
 Each command starts a fresh Bash shell in the repository; no shell state persists
-between calls. Commands time out after {environment.command_timeout:g} seconds.
+between calls. bash and test must not modify repository files: any modification
+they make is discarded, so edit files only through apply_patch. Commands time out
+after {environment.command_timeout:g} seconds.
 Command output longer than {limit} characters is truncated in the middle; the full
 output stays in the runner log. The exit code and timeout status are always reported.
 Make exactly one tool invocation per turn.
@@ -213,9 +230,9 @@ Make exactly one tool invocation per turn.
 Tools:
 - plan(steps): record the investigation, implementation, and verification plan.
 - search_symbols(query): one-step repository symbol index; use it first to locate definitions instead of grep.
-- bash(command): run quick shell checks or read files; for locating definitions use search_symbols.
+- bash(command): run READ-ONLY shell checks or read files; edits through bash are discarded. For locating definitions use search_symbols.
 - apply_patch(patch): apply one incremental Git diff.
-- test(command): run a focused test; use this after each patch.
+- test(command): run a focused test; use this after each patch. Files the test creates are removed afterwards.
 - finish(): submit the current working tree after testing the latest patch.
 
 Repository map:
@@ -223,7 +240,7 @@ Repository map:
 
 Issue:
 {problem_statement}
-"""
+{guard_note}"""
 
 
 def _observation(result, limit: int) -> str:
@@ -316,6 +333,7 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
         "patch_attempts": 0,
         "test_runs": 0,
         "test_failures": 0,
+        "write_violations": 0,
         "input_tokens": 0,
         "output_tokens": 0,
         "model_seconds": 0.0,
@@ -323,6 +341,14 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
         "total_seconds": 0.0,
         "stop_reason": "error",
     }
+    def run_command(command: str):
+        """Run one environment command, charging its time to command_seconds."""
+        started = time.monotonic()
+        try:
+            return environment.execute(command)
+        finally:
+            usage["command_seconds"] += time.monotonic() - started
+
     history = []
     plan: list[str] = []
     symbols_searched = False
@@ -370,7 +396,19 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
             finally:
                 usage["command_seconds"] += time.monotonic() - map_started
             (log_dir / "repo_map.txt").write_text(repo_map + "\n", encoding="utf-8")
-            prompt = _initial_prompt(problem_statement, environment, limit, repo_map)
+            start_status = run_command("git status --porcelain")
+            write_guard = (
+                start_status.returncode == 0 and not start_status.output.strip()
+            )
+            log({
+                "type": "write_guard",
+                "strict": write_guard,
+                "status": start_status.output if start_status.returncode == 0 else None,
+                "exit_code": start_status.returncode,
+            })
+            prompt = _initial_prompt(
+                problem_statement, environment, limit, repo_map, write_guard
+            )
             history = [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}]
             log({"type": "repository_map", "map": repo_map})
             log({"type": "prompt", "prompt": prompt})
@@ -472,15 +510,30 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
                     command = argument
                     phase = kind
 
-                command_started = time.monotonic()
-                try:
-                    result = environment.execute(command)
-                finally:
-                    usage["command_seconds"] += time.monotonic() - command_started
+                result = run_command(command)
                 observation = _observation(result, limit)
                 if kind == "apply_patch" and result.returncode == 0:
                     patch_needs_test = True
                     observation = f"Patch applied.\n{observation}"
+                    if write_guard:
+                        commit = run_command(
+                            "git add -A && git -c user.name=c1-agent "
+                            "-c user.email=c1-agent@local commit --allow-empty "
+                            "--quiet -m c1-authorized"
+                        )
+                        if commit.returncode != 0:
+                            run_command("git reset --hard HEAD && git clean -fd")
+                            log({
+                                "type": "write_guard_error",
+                                "turn": turn,
+                                "error": "authorized commit failed; patch reverted",
+                                "output": commit.output,
+                            })
+                            patch_needs_test = False
+                            observation = (
+                                "error: could not record the applied patch; it was "
+                                "reverted. Retry apply_patch.\n" + observation
+                            )
                 elif kind == "test":
                     usage["test_runs"] += 1
                     if result.returncode == 0:
@@ -495,6 +548,37 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
                     observation = f"Symbol search complete.\n{observation}"
                 elif kind == "bash":
                     usage["bash_calls"] += 1
+                if kind in {"bash", "test"}:
+                    status = run_command("git status --porcelain")
+                    dirty = status.returncode == 0 and bool(status.output.strip())
+                    if dirty:
+                        tracked = any(
+                            line and not line.startswith("??")
+                            for line in status.output.splitlines()
+                        )
+                        reverted = write_guard
+                        rollback_exit = None
+                        if reverted:
+                            rollback = run_command(
+                                "git reset --hard HEAD && git clean -fd"
+                            )
+                            rollback_exit = rollback.returncode
+                        usage["write_violations"] += 1
+                        log({
+                            "type": "bash_write_violation",
+                            "turn": turn,
+                            "kind": kind,
+                            "call_id": call["call_id"],
+                            "discarded": status.output,
+                            "reverted": reverted,
+                            "rollback_exit": rollback_exit,
+                        })
+                        if reverted and (kind == "bash" or tracked):
+                            observation += (
+                                "\nerror: this command must not modify repository "
+                                "files; the changes were discarded. Use apply_patch "
+                                "for edits."
+                            )
                 fields = {
                     "executed": True,
                     "command": command,
