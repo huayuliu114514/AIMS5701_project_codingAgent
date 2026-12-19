@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import pytest
 
 from sweagent import sweep
-from sweagent.agents import c1_agent
+from sweagent.agents import c1_agent, repository_tools
 from sweagent.dataset import Task
 from sweagent.envs import capture_patch
 from sweagent.envs.local_env import LocalEnv
@@ -133,7 +133,7 @@ def test_repository_map_plan_symbol_retrieval_and_bash(tmp_path, scripted):
     assert [tool["name"] for tool in scripted["model"].calls[0][1]] == [
         "plan", "search_symbols", "bash", "apply_patch", "test", "finish",
     ]
-    assert "<c1-symbol-search>" in env.commands[1]
+    assert "<symbol-search>" in env.commands[1]
     search_event = next(event for event in events(log_dir) if event.get("query") == "unit parser")
     assert "parse_unit" in search_event["observation"]
 
@@ -149,8 +149,6 @@ def test_incremental_patches_require_test_after_latest_patch(tmp_path, scripted)
     )
     scripted["script"].extend([
         response(call_item("plan", {"steps": ["Inspect", "Patch", "Test"]}, "plan")),
-        response(call_item("apply_patch", {"patch": patch}, "before-search")),
-        response(call_item("search_symbols", {"query": "parser"}, "search")),
         response(call_item("apply_patch", {"patch": patch}, "patch-1")),
         response(finish_item("early-finish")),
         response(call_item("test", {"command": "pytest -q tests/test_parser.py"}, "test-1")),
@@ -161,7 +159,6 @@ def test_incremental_patches_require_test_after_latest_patch(tmp_path, scripted)
     ])
     env = FakeEnvironment([
         Result("parser.py\0", 0),
-        Result("parser.py:1: parse", 0),
         Result("", 0),
         Result("1 failed\n", 1),
         Result("", 0),
@@ -171,20 +168,20 @@ def test_incremental_patches_require_test_after_latest_patch(tmp_path, scripted)
     usage, log_dir = run_agent(tmp_path, scripted, env)
 
     assert usage["stop_reason"] == "finish"
-    assert usage["model_requests"] == 10
+    assert usage["model_requests"] == 8
+    assert usage["symbol_searches"] == 0
     assert usage["patch_attempts"] == 2
     assert usage["patches_applied"] == 2
     assert usage["peak_context_tokens"] == 15
     assert usage["test_runs"] == 2
     assert usage["test_failures"] == 1
-    assert len(env.commands) == 6
-    assert "git apply --recount" in env.commands[2]
-    assert "pytest -q tests/test_parser.py" in env.commands[3]
-    assert "run search_symbols" in scripted["model"].calls[2][0][-1]["output"]
-    history = scripted["model"].calls[5][0]
+    assert len(env.commands) == 5
+    assert "git apply --recount" in env.commands[1]
+    assert "pytest -q tests/test_parser.py" in env.commands[2]
+    history = scripted["model"].calls[3][0]
     assert "tests are still required" in history[-1]["output"]
-    assert "exit_code: 1" in scripted["model"].calls[6][0][-1]["output"]
-    assert "tests are still required" in scripted["model"].calls[7][0][-1]["output"]
+    assert "exit_code: 1" in scripted["model"].calls[4][0][-1]["output"]
+    assert "tests are still required" in scripted["model"].calls[5][0][-1]["output"]
     test_events = [
         event for event in events(log_dir)
         if event.get("name") == "test"
@@ -245,7 +242,7 @@ def test_symbol_search_script_finds_python_definitions(tmp_path):
 
     encoded_query = base64.b64encode(b"unit parser").decode("ascii")
     completed = subprocess.run(
-        [sys.executable, "-c", c1_agent.SYMBOL_SEARCH_SCRIPT, encoded_query],
+        [sys.executable, "-c", repository_tools.SYMBOL_SEARCH_SCRIPT, encoded_query],
         cwd=repo,
         capture_output=True,
         text=True,
@@ -344,7 +341,7 @@ def test_dirty_checkout_left_intact(tmp_path, scripted, checkout):
 def test_language_map_reports_only_existing_types():
     paths = ["README.md", "lib/parser.py", "lib/tests/test_it.py", "lib/old.c", "x.H",
              "a.cpp", "main.java", "bin/a.sh", "b.BAT", "a.ps1", "go.cmd"]
-    text = c1_agent._repository_map(FakeEnvironment([Result("\0".join(paths), 0)]), 5000)
+    text = repository_tools.repository_map(FakeEnvironment([Result("\0".join(paths), 0)]), 5000)
     for label in ("Python: 2", "C: 1", "C++: 2", "Java: 1", "Shell: 1", "Batch: 1",
                   "PowerShell: 1", "CMD: 1", "README.md", "in test directories: 1"):
         assert label in text
@@ -354,7 +351,7 @@ def test_language_map_reports_only_existing_types():
 
 def test_map_accounts_for_late_packages_before_truncating():
     paths = [f"docs/{i}/example.py" for i in range(200)] + ["z/printing/latex.py"]
-    text = c1_agent._repository_map(FakeEnvironment([Result("\0".join(paths), 0)]), 200)
+    text = repository_tools.repository_map(FakeEnvironment([Result("\0".join(paths), 0)]), 200)
     assert "Python: 201" in text and "z/  Python: 1" in text
     assert len(text) <= 200
 

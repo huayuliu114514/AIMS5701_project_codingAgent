@@ -1,1 +1,1 @@
-"""Agent scaffolds: C0 is the minimal baseline and C1 adds repository-aware tools."""
+"""Minimal (C0, C2_2) and structured (C1, C2) coding agents."""

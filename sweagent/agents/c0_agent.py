@@ -5,6 +5,7 @@ import json
 import time
 from pathlib import Path
 
+from sweagent.agents import repository_tools as repo
 from sweagent.model import ContextLimitError, ResponsesModel, logged_config
 
 CONTINUE = "Continue, or call finish to submit the current changes."
@@ -40,7 +41,7 @@ TOOLS = [
 ]
 
 
-def _initial_prompt(problem_statement: str, environment, limit: int) -> str:
+def _initial_prompt(problem_statement: str, environment, limit: int, overview: str | None = None) -> str:
     return f"""You are fixing a software issue in the repository at {environment.workdir}.
 
 Resolve the issue by modifying the repository. Choose your own approach and any verification you find useful. The repository is prepared: its dependencies are installed and its environment is active. Each bash call starts a fresh Bash shell in that directory; no shell state (working directory, variables, aliases, history) persists between calls. Commands time out after {environment.command_timeout:g} seconds. Command output longer than {limit} characters is truncated in the middle; the full output stays in the runner log. The exit code and timeout status are always reported.
@@ -51,7 +52,7 @@ Tools:
 - bash(command): run a Bash command in the repository.
 - finish(): submit the current working tree and end the task. Call it when you are done, whether or not tests pass.
 
-Issue:
+{repo.map_prompt(overview)}Issue:
 {problem_statement}
 """
 
@@ -70,7 +71,7 @@ def _observation(result, limit: int) -> str:
     return f"exit_code: {result.returncode}\ntimed_out: {timed_out}\noutput:\n{output}"
 
 
-def _tool_action(call: dict):
+def _tool_action(call: dict, *, awareness: bool = False):
     name = call.get("name")
     try:
         arguments = json.loads(call.get("arguments", ""))
@@ -78,6 +79,8 @@ def _tool_action(call: dict):
         return None, "error: invalid JSON arguments"
     if not isinstance(arguments, dict):
         return None, "error: arguments must be a JSON object"
+    if name == "search_symbols" and awareness:
+        return repo.search_action(arguments)
     if name == "bash":
         command = arguments.get("command")
         if not isinstance(command, str):
@@ -95,12 +98,18 @@ def _write_json(path: Path, value) -> None:
 
 
 def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) -> dict:
+    return run_minimal(problem_statement, environment, config, log_dir, awareness=False)
+
+
+def run_minimal(problem_statement: str, environment, config: dict, log_dir: Path, *, awareness: bool) -> dict:
+    """C0 and C2_2 share Bash editing, linear history and unconditional finish."""
+    scaffold = "c2_2" if awareness else "c0"
+    tools = [repo.SEARCH_TOOL, *TOOLS] if awareness else TOOLS
     started = time.monotonic()
     log_dir = Path(log_dir)
     model = ResponsesModel(config)
     limit = config.get("max_observation_chars", DEFAULT_MAX_OBSERVATION_CHARS)
-    prompt = _initial_prompt(problem_statement, environment, limit)
-    history = [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}]
+    history = []
     usage = {
         "model_requests": 0,
         "bash_calls": 0,
@@ -111,6 +120,8 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
         "total_seconds": 0.0,
         "stop_reason": "error",
     }
+    if awareness:
+        usage.update(symbol_searches=0, command_seconds=0.0, peak_context_tokens=0)
 
     with (log_dir / "trajectory.jsonl").open("a", encoding="utf-8") as trajectory:
         def log(event: dict) -> None:
@@ -133,28 +144,34 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
                 **fields,
             })
 
-        log({
-            "type": "start",
-            "model": config["model"],
-            "config": logged_config(config),
-            "prompt": prompt,
-            "tools": TOOLS,
-            "workdir": environment.workdir,
-            "command_timeout": environment.command_timeout,
-            "max_observation_chars": limit,
-        })
-
-        phase = "model"
+        phase = "repository_map" if awareness else "model"
         try:
+            overview = repo.prepare_map(environment, config, log_dir, usage) if awareness else None
+            prompt = _initial_prompt(problem_statement, environment, limit, overview)
+            history = [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}]
+            log({
+                "type": "start",
+                "scaffold": scaffold,
+                "repository_awareness": awareness,
+                "model": config["model"],
+                "config": logged_config(config),
+                "prompt": prompt,
+                "tools": tools,
+                "workdir": environment.workdir,
+                "command_timeout": environment.command_timeout,
+                "max_observation_chars": limit,
+            })
+            if awareness:
+                log({"type": "repository_map", "map": overview})
             while True:
                 phase = "model"
                 usage["model_requests"] += 1
                 turn = usage["model_requests"]
                 log({"type": "request", "turn": turn})
-                print(f"[c0] turn {turn}: request", flush=True)
+                print(f"[{scaffold}] turn {turn}: request", flush=True)
                 request_started = time.monotonic()
                 try:
-                    response = model.complete(history, TOOLS)
+                    response = model.complete(history, tools)
                 finally:
                     usage["model_seconds"] += time.monotonic() - request_started
 
@@ -163,6 +180,10 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
                 reported = response["usage"]
                 usage["input_tokens"] += reported["input_tokens"]
                 usage["output_tokens"] += reported["output_tokens"]
+                if awareness:
+                    usage["peak_context_tokens"] = max(
+                        usage["peak_context_tokens"], reported["input_tokens"] + reported["output_tokens"]
+                    )
                 output = response["output"]
                 history.extend(output)
                 calls = [item for item in output if item["type"] == "function_call"]
@@ -171,7 +192,7 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
                     observation = "error: more than one tool call in one response; no calls were executed"
                     for call in calls:
                         record_result(turn, call, observation, executed=False)
-                    print(f"[c0] turn {turn}: protocol error", flush=True)
+                    print(f"[{scaffold}] turn {turn}: protocol error", flush=True)
                     continue
 
                 if not calls:
@@ -180,48 +201,60 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
                         "content": [{"type": "input_text", "text": CONTINUE}],
                     })
                     log({"type": "continuation", "turn": turn, "text": CONTINUE})
-                    print(f"[c0] turn {turn}: no tool call", flush=True)
+                    print(f"[{scaffold}] turn {turn}: no tool call", flush=True)
                     continue
 
                 call = calls[0]
-                action, error = _tool_action(call)
+                action, error = _tool_action(call, awareness=awareness)
                 if error is not None:
                     record_result(turn, call, error, executed=False)
-                    print(f"[c0] turn {turn}: tool error", flush=True)
+                    print(f"[{scaffold}] turn {turn}: tool error", flush=True)
                     continue
 
                 kind, command = action
                 if kind == "finish":
                     log({"type": "finish", "turn": turn, "call_id": call["call_id"]})
                     usage["stop_reason"] = "finish"
-                    print(f"[c0] turn {turn}: finish", flush=True)
+                    print(f"[{scaffold}] turn {turn}: finish", flush=True)
                     break
 
-                phase = "bash"
-                usage["bash_calls"] += 1
-                bash_started = time.monotonic()
+                phase = kind
+                fields = {}
+                if kind == "search_symbols":
+                    usage["symbol_searches"] += 1
+                    fields["query"] = command
+                    command = repo.search_command(command)
+                else:
+                    usage["bash_calls"] += 1
+                command_started = time.monotonic()
                 try:
                     result = environment.execute(command)
                 finally:
-                    usage["bash_seconds"] += time.monotonic() - bash_started
+                    elapsed = time.monotonic() - command_started
+                    if awareness:
+                        usage["command_seconds"] += elapsed
+                    if kind == "bash":
+                        usage["bash_seconds"] += elapsed
 
                 observation = _observation(result, limit)
+                if kind == "search_symbols" and result.returncode == 0:
+                    observation = f"Symbol search complete.\n{observation}"
                 record_result(
                     turn, call, observation, executed=True, command=command,
                     exit_code=result.returncode, timed_out=result.timed_out,
-                    full_output=result.output,
+                    full_output=result.output, **fields,
                 )
-                print(f"[c0] turn {turn}: bash exit={result.returncode} "
+                print(f"[{scaffold}] turn {turn}: {kind} exit={result.returncode} "
                       f"timed_out={result.timed_out}", flush=True)
         except ContextLimitError as error:
             log({"type": "model_error", "turn": usage["model_requests"],
                  "error": "context_length_exceeded", "body": error.body})
             usage["stop_reason"] = "context_limit"
-            print("[c0] context limit", flush=True)
+            print(f"[{scaffold}] context limit", flush=True)
         except KeyboardInterrupt:
             log({"type": "interrupted", "turn": usage["model_requests"], "phase": phase})
             usage["stop_reason"] = "interrupted"
-            print("[c0] interrupted", flush=True)
+            print(f"[{scaffold}] interrupted", flush=True)
         finally:
             usage["total_seconds"] = time.monotonic() - started
             log({"type": "stop", "stop_reason": usage["stop_reason"], "usage": usage})

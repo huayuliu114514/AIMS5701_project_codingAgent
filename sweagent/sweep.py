@@ -24,6 +24,7 @@ def create_environment(kind: str, task: Task, workspace_root: Path | None, confi
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TASKS = ROOT / "data" / "tasks.jsonl"
+BUILTINS = {name: f"sweagent.agents.{name}_agent:run_agent" for name in ("c0", "c1", "c2", "c2_2")}
 
 
 def git(repo_dir: Path, *args: str) -> str:
@@ -84,6 +85,7 @@ def run(
                     "kind": environment,
                     "workdir": env.workdir,
                     "image": task.image if environment == "docker" else None,
+                    "network_disabled": env.network_disabled if environment == "docker" else None,
                     "start_commit": start_commit,
                 })
                 started = time.monotonic()
@@ -156,9 +158,8 @@ def main(argv: list[str] | None = None) -> None:
         child.add_argument("--run-id", required=True)
         child.add_argument("--output-dir", type=Path)
 
-    run_parser.add_argument("--agent", default="sweagent.agents.c0_agent:run_agent",
-                            help="Python callable: module:function")
-    run_parser.add_argument("--scaffold", default="c0", help="Experiment label")
+    run_parser.add_argument("--agent", help="Optional Python callable: module:function")
+    run_parser.add_argument("--scaffold", help="Select c0 (default), c1, c2, c2_2 or label a custom --agent")
     run_parser.add_argument("--config", type=Path, required=True, help="JSON model and execution config")
     run_parser.add_argument("--environment", choices=["local", "docker"], default="docker")
     run_parser.add_argument("--workspace-root", type=Path, help="Prepared checkouts; required in local mode")
@@ -172,6 +173,16 @@ def main(argv: list[str] | None = None) -> None:
         tasks = [task for task in tasks if task.instance_id in args.instance_ids]
 
     if args.command == "run":
+        if args.agent is None:
+            args.scaffold = args.scaffold or "c0"
+            if args.scaffold not in BUILTINS:
+                run_parser.error("unknown scaffold; supply --agent for a custom callable")
+            args.agent = BUILTINS[args.scaffold]
+        else:
+            builtin = next((key for key, value in BUILTINS.items() if value == args.agent), None)
+            if builtin and args.scaffold and builtin != args.scaffold:
+                run_parser.error(f"--agent {args.agent} requires --scaffold {builtin}")
+            args.scaffold = args.scaffold or builtin or "custom"
         module_name, function_name = args.agent.split(":")
         agent = getattr(importlib.import_module(module_name), function_name)
         config = json.loads(args.config.read_text(encoding="utf-8"))

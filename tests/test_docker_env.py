@@ -23,6 +23,15 @@ def environment():
         env.close()
 
 
+def test_agent_has_only_loopback(environment):
+    environment.container.reload()
+    assert environment.container.attrs["Config"]["NetworkDisabled"] is True
+    assert not environment.container.attrs["NetworkSettings"]["Networks"]
+    result = environment.execute("ls -1 /sys/class/net")
+    assert result.returncode == 0
+    assert result.output.splitlines() == ["lo"]
+
+
 def test_image_environment_fresh_shell_patch_and_cleanup():
     env = DockerEnv(IMAGE)
     container_id = env.container.id
@@ -93,5 +102,8 @@ def test_interrupt_restarts_same_filesystem_for_patch_capture(environment, monke
     monkeypatch.setattr(environment.container, "exec_run", interrupt)
     with pytest.raises(KeyboardInterrupt):
         environment.execute("sleep 30")
+    environment.container.reload()
+    assert environment.container.attrs["Config"]["NetworkDisabled"] is True
+    assert not environment.container.attrs["NetworkSettings"]["Networks"]
     assert environment.execute("cat c0_interrupted.txt").output == "before"
     assert "c0_interrupted.txt" in capture_patch(environment, environment.git("rev-parse", "HEAD").strip())

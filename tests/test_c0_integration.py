@@ -78,6 +78,8 @@ def test_http_to_agent_to_submission(tmp_path, responses_server, environment):
     prediction = json.loads(path.read_text())
     assert "c0_integration.py" in prediction["model_patch"]
     assert "+value = 2" in prediction["model_patch"]
+    metadata = json.loads((output / task.instance_id / "environment.json").read_text())
+    assert metadata["network_disabled"] is (True if environment == "docker" else None)
     usage = json.loads((output / task.instance_id / "usage.json").read_text())["usage"]
     assert usage["stop_reason"] == "finish"
     assert usage["model_requests"] == 2
