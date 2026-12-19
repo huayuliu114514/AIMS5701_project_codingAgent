@@ -6,6 +6,7 @@ import subprocess
 import sys
 import types
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -208,6 +209,22 @@ def test_runner_context_stop_submits_then_continues(tmp_path, prepared):
     assert len(predictions.read_text().splitlines()) == 2
 
 
+@pytest.mark.parametrize("disabled, networks", [(False, {}), (True, {"bridge": {}})])
+def test_docker_refuses_unverified_isolation(disabled, networks):
+    from sweagent.envs.docker_env import DockerEnv
+
+    with patch("sweagent.envs.docker_env.docker.from_env") as connect:
+        client = connect.return_value
+        container = client.containers.run.return_value
+        container.attrs = {"Config": {"NetworkDisabled": disabled},
+                           "NetworkSettings": {"Networks": networks}}
+        with pytest.raises(RuntimeError, match="refusing to run"):
+            DockerEnv("test-image")
+        assert client.containers.run.call_args.kwargs["network_disabled"] is True
+        container.remove.assert_called_once_with(force=True)
+        client.close.assert_called_once_with()
+
+
 def test_docker_selection_and_cleanup_on_agent_failure(tmp_path, prepared, monkeypatch):
     tasks, _, _ = prepared
     created = []
@@ -215,6 +232,7 @@ def test_docker_selection_and_cleanup_on_agent_failure(tmp_path, prepared, monke
 
     class FakeDocker:
         workdir = "/testbed"
+        network_disabled = True
 
         def __init__(self, image, command_timeout):
             created.append((image, command_timeout))

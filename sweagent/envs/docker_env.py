@@ -1,4 +1,4 @@
-"""Execute actions in a fresh prepared SWE-bench instance container."""
+"""Execute agent actions in a fresh, offline SWE-bench instance container."""
 from __future__ import annotations
 
 import json
@@ -20,8 +20,19 @@ class DockerEnv:
         self.container = self.client.containers.run(
             image, ["/bin/bash", "-c", "sleep infinity"],
             detach=True, working_dir=self.workdir,
+            network_disabled=True,
             labels={"swe-scaffold-study": "agent"},
         )
+        try:
+            # Verify the running instance, not just the requested launch options.
+            self.container.reload()
+            attrs = self.container.attrs
+            self.network_disabled = attrs["Config"].get("NetworkDisabled") is True
+            if not self.network_disabled or attrs["NetworkSettings"]["Networks"]:
+                raise RuntimeError("Docker did not isolate the agent container; refusing to run")
+        except BaseException:
+            self.close()
+            raise
 
     def execute(self, command: str) -> CommandResult:
         try:
