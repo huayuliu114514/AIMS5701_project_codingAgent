@@ -102,22 +102,23 @@ def _initial_prompt(
     problem_statement: str, environment, limit: int, repo_map: str | None, start_commit: str
 ) -> str:
     return f"""Fix the issue in {environment.workdir} with a small, maintainable change.
+
+Issue:
+{problem_statement}
+
+Inspect relevant code and tests. Record a brief plan before your first patch. Edit only with apply_patch. If a patch fails, re-read the source and adjust the diff rather than repeating it. Never weaken tests to make them pass. After a coherent change, use test to run focused checks and relevant existing tests. Inspect failures and exceptions, fix the cause and rerun failing checks. Review the cumulative diff with git diff {start_commit} before submitting.
+
+Patches are committed automatically. Repository edits by bash or test are rolled back. Each command has a fresh shell and a {environment.command_timeout:g}s timeout. Output is truncated automatically at {limit} characters; avoid piping tests through tail. Verify the latest changes before submitting.
+
 Make exactly one tool invocation per turn.
 
-Use bash to inspect relevant code and tests. Record a brief plan before your first patch.
-Edit only with apply_patch. If a patch fails, re-read the source and adjust
-the diff rather than repeating it. Never weaken tests to make them pass.
-After a coherent change, use test to run focused checks and relevant existing
-tests. Inspect failures and exceptions, fix the cause and rerun failing checks.
-Review the cumulative diff with git diff {start_commit} before finish.
-
-Patches are committed automatically. Repository edits by bash or test are
-rolled back. Each command has a fresh shell and a {environment.command_timeout:g}s
-timeout. Output is truncated automatically at {limit} characters; avoid piping
-tests through tail. Verify the latest changes before submitting.
-
-{repo.map_prompt(repo_map)}Issue:
-{problem_statement}
+{repo.map_prompt(repo_map)}Tools:
+- plan(steps): record a short, ordered plan before making code changes.
+- search_symbols(query): rank Python definitions by symbol or concept and return file:line locations.
+- bash(command): inspect files, repository state or runtime behavior without editing files.
+- apply_patch(patch): apply a Git diff and checkpoint the change.
+- test(command): run regression checks and inspect the output for failures.
+- finish(): submit the current working tree after verifying the latest patch.
 """
 
 
@@ -243,10 +244,13 @@ def _restore(run_command, checkpoint):
 
 
 def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) -> dict:
-    return run_structured(problem_statement, environment, config, log_dir, awareness=True)
+    return run_structured(problem_statement, environment, config, log_dir, awareness=True, prompt_builder=_initial_prompt)
 
 
-def run_structured(problem_statement: str, environment, config: dict, log_dir: Path, *, awareness: bool) -> dict:
+def run_structured(
+    problem_statement: str, environment, config: dict, log_dir: Path, *,
+    awareness: bool, prompt_builder,
+) -> dict:
     """C1 and C2 share the entire planning, patching and verification loop."""
     scaffold = "c1" if awareness else "c2"
     tools = TOOLS if awareness else [tool for tool in TOOLS if tool["name"] != "search_symbols"]
@@ -330,7 +334,7 @@ def run_structured(problem_statement: str, environment, config: dict, log_dir: P
                 raise RuntimeError(f"{scaffold} requires a clean, disposable checkout; existing changes left intact")
             checkpoint = start_commit
             log({"type": "write_guard", "strict": True, "start_commit": start_commit})
-            prompt = _initial_prompt(problem_statement, environment, limit, repo_map, start_commit)
+            prompt = prompt_builder(problem_statement, environment, limit, repo_map, start_commit)
             history = [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}]
             log({"type": "prompt", "prompt": prompt})
 
