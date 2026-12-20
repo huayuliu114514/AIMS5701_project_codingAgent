@@ -101,7 +101,10 @@ def run_agent(problem_statement: str, environment, config: dict, log_dir: Path) 
     return run_minimal(problem_statement, environment, config, log_dir, awareness=False)
 
 
-def run_minimal(problem_statement: str, environment, config: dict, log_dir: Path, *, awareness: bool) -> dict:
+def run_minimal(
+    problem_statement: str, environment, config: dict, log_dir: Path, *,
+    awareness: bool, prompt_builder=_initial_prompt,
+) -> dict:
     """C0 and C2_2 share Bash editing, linear history and unconditional finish."""
     scaffold = "c2_2" if awareness else "c0"
     tools = [repo.SEARCH_TOOL, *TOOLS] if awareness else TOOLS
@@ -147,7 +150,7 @@ def run_minimal(problem_statement: str, environment, config: dict, log_dir: Path
         phase = "repository_map" if awareness else "model"
         try:
             overview = repo.prepare_map(environment, config, log_dir, usage) if awareness else None
-            prompt = _initial_prompt(problem_statement, environment, limit, overview)
+            prompt = prompt_builder(problem_statement, environment, limit, overview)
             history = [{"role": "user", "content": [{"type": "input_text", "text": prompt}]}]
             log({
                 "type": "start",

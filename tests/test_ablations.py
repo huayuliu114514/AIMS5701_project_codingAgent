@@ -1,11 +1,13 @@
 """Compare the built-ins through the CLI, with real Git and scripted model calls."""
 import json
+import re
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
 from sweagent import sweep
-from sweagent.agents import repository_tools
+from sweagent.agents import c0_agent, c1_agent, c2_agent, c2_2_agent, repository_tools
 from sweagent.dataset import Task, save
 from sweagent.envs.local_env import LocalEnv
 from sweagent.model import ResponsesModel
@@ -95,10 +97,32 @@ def test_tool_exposure_and_dispatch(run_variant, name):
         assert not any("ls-files" in cmd or "symbol-search" in cmd for cmd in commands)
     if structured:
         expected.update({"plan", "apply_patch", "test"})
+        assert prompt.index(ISSUE.problem_statement) < prompt.index("Inspect relevant code and tests.") < prompt.index("Tools:")
+        assert "Use bash to inspect" not in prompt
+        assert prompt.rstrip().endswith("after verifying the latest patch.")
     assert {t["name"] for t in tools} == expected
+    signatures = re.findall(r"^- (\w+)\((\w*)\):", prompt, re.MULTILINE)
+    assert signatures == [(t["name"], ", ".join(t["parameters"]["required"])) for t in tools]
     assert [e["executed"] for e in events if e["type"] == "tool_result"] == [aware, structured]
     assert (logs / "plan.json").exists() == structured
     assert any(e["type"] == "write_guard" for e in events) == structured
+
+
+@pytest.mark.parametrize("structured", [False, True])
+def test_prompt_pair_differs_only_by_awareness(structured):
+    env = SimpleNamespace(workdir="/testbed", command_timeout=60)
+    args = ("Fix the result.\nKeep the API.", env, 20000)
+    overview = "Tracked files: 1\nPython: 1"
+    if structured:
+        aware = c1_agent._initial_prompt(*args, overview, "abc123")
+        plain = c2_agent._initial_prompt(*args, None, "abc123")
+    else:
+        aware = c2_2_agent._initial_prompt(*args, overview)
+        plain = c0_agent._initial_prompt(*args)
+    assert "You may use search_symbols to locate Python definitions." in aware
+    assert "search_symbols" not in plain
+    without_map = aware.replace(repository_tools.map_prompt(overview), "", 1)
+    assert re.sub(r"^- search_symbols\(query\): .*\n", "", without_map, count=1, flags=re.MULTILINE) == plain
 
 
 @pytest.mark.parametrize("name", ["c1", "c2"])
